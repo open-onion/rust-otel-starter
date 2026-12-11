@@ -1,6 +1,6 @@
 //! rust-otel-starter —— Rust 微服务 OpenTelemetry 上报脚手架
 //!
-//! * Axum HTTP 服务 + SQLite（sqlx），数据不持久化，默认用内存库
+//! * Axum HTTP 服务 + Neon Postgres（sqlx），数据持久化在 Neon 上
 //! * 启动时跑 migrations/ 下的迁移，users 表为空时执行 seeds/seed_users.sql
 //! * tracing 产生 spans，经 OTLP/HTTP 上报到 OTEL_EXPORTER_OTLP_ENDPOINT
 //!   指定的后端（Grafana Cloud 免费版 / SigNoz Cloud / 本地 Collector 都行）；
@@ -17,26 +17,31 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    Json, Router,
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
     routing::get,
+    Json, Router,
 };
-use opentelemetry::{KeyValue, global, metrics::Counter, trace::TracerProvider as _};
+use opentelemetry::{global, metrics::Counter, trace::TracerProvider as _, KeyValue};
 use opentelemetry_http::HeaderInjector;
 use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::{
-    Resource,
     metrics::{PeriodicReader, SdkMeterProvider},
     propagation::TraceContextPropagator,
     trace::SdkTracerProvider,
+    Resource,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
-use tracing::{Instrument, info, info_span};
+use sqlx::PgPool;
+use tracing::{info, info_span, Instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use tracing_subscriber::{EnvFilter, fmt, layer::{Layer as _, SubscriberExt}, util::SubscriberInitExt};
+use tracing_subscriber::{
+    fmt,
+    layer::{Layer as _, SubscriberExt},
+    util::SubscriberInitExt,
+    EnvFilter,
+};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -63,7 +68,7 @@ struct CreateUser {
 
 #[derive(Clone)]
 struct AppState {
-    pool: SqlitePool,
+    pool: PgPool,
     http: reqwest::Client,
     base_url: String,
     http_requests: Counter<u64>,
@@ -96,7 +101,11 @@ fn otlp_config() -> Option<(String, HashMap<String, String>, Protocol)> {
         "http/json" => Protocol::HttpJson,
         _ => Protocol::HttpBinary,
     };
-    Some((endpoint.trim_end_matches('/').to_string(), headers, protocol))
+    Some((
+        endpoint.trim_end_matches('/').to_string(),
+        headers,
+        protocol,
+    ))
 }
 
 fn init_telemetry() -> anyhow::Result<(Option<SdkTracerProvider>, Option<SdkMeterProvider>)> {
@@ -119,7 +128,7 @@ fn init_telemetry() -> anyhow::Result<(Option<SdkTracerProvider>, Option<SdkMete
         .with_http()
         .with_endpoint(format!("{endpoint}/v1/traces"))
         .with_headers(headers.clone())
-        .with_protocol(protocol.clone())
+        .with_protocol(protocol)
         .build()?;
     let tracer_provider = SdkTracerProvider::builder()
         .with_batch_exporter(span_exporter)
@@ -179,10 +188,20 @@ fn init_logging(tracer_provider: &Option<SdkTracerProvider>) {
 // 数据库：迁移 + 种子
 // ---------------------------------------------------------------------------
 
-async fn init_db() -> anyhow::Result<SqlitePool> {
+async fn init_db() -> anyhow::Result<PgPool> {
     let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "sqlite::memory:?cache=shared".to_string());
-    let pool = SqlitePool::connect(&database_url).await?;
+        .map_err(|_| anyhow::anyhow!("DATABASE_URL 未设置：填入 Neon 的连接串，如 postgresql://<user>:<password>@<host>/<db>?sslmode=require"))?;
+    // Neon 用的是 PgBouncer（transaction 模式）的 pooler：它不支持带名字的
+    // prepared statement，所以把 sqlx 的 statement cache 关掉（容量 0），
+    // 否则查询会报 prepared statement already exists / does not exist。
+    // 注意：如果连接串里有 channel_binding=require 而启动报错 unknown option，
+    // 把它从 DATABASE_URL 里去掉（sqlx 0.8 不支持该参数，Neon 默认不强制）。
+    let mut options: sqlx::postgres::PgConnectOptions = database_url.parse()?;
+    options = options.statement_cache_capacity(0);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(&pool)
@@ -216,13 +235,21 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 #[tracing::instrument(skip(state))]
-async fn list_users(State(state): State<Arc<AppState>>) -> Result<Json<Vec<User>>, (StatusCode, String)> {
+async fn list_users(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<User>>, (StatusCode, String)> {
     let users = async {
-        sqlx::query_as::<_, User>("SELECT id, name, email, created_at FROM users ORDER BY created_at")
-            .fetch_all(&state.pool)
-            .await
+        sqlx::query_as::<_, User>(
+            "SELECT id, name, email, created_at::text AS created_at FROM users ORDER BY created_at",
+        )
+        .fetch_all(&state.pool)
+        .await
     }
-    .instrument(info_span!("db.query", db.system = "sqlite", db.statement = "SELECT users"))
+    .instrument(info_span!(
+        "db.query",
+        db.system = "postgresql",
+        db.statement = "SELECT users"
+    ))
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     count_requests(&state, "/users", 200);
@@ -237,7 +264,7 @@ async fn create_user(
     let id = Uuid::new_v4().to_string();
     let user = async {
         sqlx::query_as::<_, User>(
-            "INSERT INTO users (id, name, email) VALUES (?, ?, ?) RETURNING id, name, email, created_at",
+            "INSERT INTO users (id, name, email) VALUES ($1, $2, $3) RETURNING id, name, email, created_at::text AS created_at",
         )
         .bind(&id)
         .bind(&payload.name)
@@ -245,7 +272,7 @@ async fn create_user(
         .fetch_one(&state.pool)
         .await
     }
-    .instrument(info_span!("db.query", db.system = "sqlite", db.statement = "INSERT users"))
+    .instrument(info_span!("db.query", db.system = "postgresql", db.statement = "INSERT users"))
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     count_requests(&state, "/users", 201);
@@ -258,7 +285,7 @@ async fn get_user(
     Path(id): Path<String>,
 ) -> Result<Json<User>, (StatusCode, String)> {
     let user = sqlx::query_as::<_, User>(
-        "SELECT id, name, email, created_at FROM users WHERE id = ?",
+        "SELECT id, name, email, created_at::text AS created_at FROM users WHERE id = $1",
     )
     .bind(&id)
     .fetch_optional(&state.pool)
@@ -273,7 +300,9 @@ async fn get_user(
 /// 一个请求里做两次 DB 查询，再带着 traceparent 去调自己的 /health，
 /// 在后端能看到 parent span -> db span -> client span -> server span 的完整链路
 #[tracing::instrument(skip(state))]
-async fn fanout(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn fanout(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let span = info_span!("fanout.work", otel.kind = "internal");
     let _guard = span.enter();
 
@@ -283,7 +312,7 @@ async fn fanout(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::V
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let users = sqlx::query_as::<_, User>(
-        "SELECT id, name, email, created_at FROM users ORDER BY created_at LIMIT 2",
+        "SELECT id, name, email, created_at::text AS created_at FROM users ORDER BY created_at LIMIT 2",
     )
     .fetch_all(&state.pool)
     .await
