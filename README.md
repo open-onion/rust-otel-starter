@@ -1,6 +1,6 @@
 # rust-otel-starter
 
-Rust 微服务脚手架：Axum + SQLite + OpenTelemetry 上报，开箱即用。
+Rust 微服务脚手架：Axum + Neon Postgres + OpenTelemetry 上报，开箱即用。
 
 ## 先说结论：Cloudflare 能不能当免费 OTEL 后端？
 
@@ -23,7 +23,7 @@ SigNoz 是你最喜欢的，但：
 ## 环境要求
 
 - Rust 工具链（`cargo`；本机用 Rust 1.100 验证过）
-- 不需要数据库服务：默认内存 SQLite；不需要 OTEL 后端也能跑（不填 endpoint 就只看本地日志）
+- 需要一个 Neon Postgres 数据库（免费套餐就行）：在 Neon 控制台建项目，复制连接串填到 `.env` 的 `DATABASE_URL`；不需要 OTEL 后端也能跑（不填 endpoint 就只看本地日志）
 - Docker（可选，用来跑容器版）
 
 ## 跑起来
@@ -47,14 +47,13 @@ curl localhost:3000/demo/fanout      # 扇出 + trace 透传：一次请求产�
 去后端（Grafana Cloud Explore > Tempo / SigNoz Traces）搜 `service.name = rust-otel-starter`，能看到：
 
 - `GET /users`、`POST /users`、`GET /demo/fanout` 的 handler span
-- handler 下的 `db.query` 子 span（SQLite 查询）
+- handler 下的 `db.query` 子 span（Postgres 查询）
 - `/demo/fanout` 里 `http.client` 调 `/health` 的 client span，以及它在服务端产生的子 span（traceparent 透传的证明）
 - 指标 `http_requests_total`（按 route 和 status 打标签，10 秒上报一次）
 
 ## 数据
 
-- 数据库用 SQLite，默认内存库（`sqlite::memory:?cache=shared`），**不持久化**，重启就没了；想落盘把 `DATABASE_URL` 改成 `sqlite:demo.db`。
-- 后续计划：数据库迁到 Neon Postgres，`DATABASE_URL` 改成 Postgres 连接串即可（migration/seed 需换成 Postgres 方言）。
+- 数据库用 Neon Postgres，数据持久化在 Neon 上；`DATABASE_URL` 必填（见 `.env.example`，连接串里有 `&` 时记得加引号）。
 - `migrations/20251125000000_create_users.sql`：建 `users` 表。
 - `seeds/seed_users.sql`：3 条种子数据，启动时表为空才插入。
 
@@ -77,11 +76,16 @@ curl localhost:3000/demo/fanout      # 扇出 + trace 透传：一次请求产�
 | 变量 | 说明 |
 | --- | --- |
 | `PORT` | 监听端口，默认 3000 |
-| `DATABASE_URL` | 默认内存 SQLite |
+| `DATABASE_URL` | Neon Postgres 连接串（必填），如 `postgresql://<user>:<password>@<host>/<db>?sslmode=require` |
 | `RUST_LOG` | 日志级别，默认 `rust_otel_starter=debug` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP 根地址，如 `https://otlp-gateway-<region>.grafana.net/otlp`（不填 = 不上报） |
 | `OTEL_EXPORTER_OTLP_HEADERS` | 逗号分隔的 `k=v`，如 `Authorization=Basic xxx` |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf`（默认）或 `http/json` |
+
+## 开发
+
+- 本地：`cargo fmt` 格式化，`cargo clippy --all-targets -- -D warnings` 做 lint，`cargo test` 跑测试。
+- 每次 push / PR 到 main，GitHub Actions 会自动跑上面这三项（`.github/workflows/ci.yml`）。
 
 ## Docker
 
