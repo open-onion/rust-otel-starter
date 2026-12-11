@@ -2,7 +2,7 @@
 name = "rust-otel-starter"
 version = "0.1.0"
 edition = "2021"
-description = "Rust 微服务脚手架：Axum + SQLite + OpenTelemetry 上报（OTLP traces/metrics）"
+description = "Rust 微服务脚手架：Axum + Neon Postgres + OpenTelemetry 上报（OTLP traces/metrics）"
 license = "MIT"
 
 [dependencies]
@@ -14,18 +14,22 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 reqwest = { version = "0.12", features = ["json"] }
 
-sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio", "migrate", "uuid"] }
+# sqlx 的 postgres 特性 + rustls（Neon 要求 sslmode=require，没有 TLS 特性连不上）。
+# 注意：Neon 的连接串里可能带 channel_binding=require，sqlx 0.8 不支持该参数，
+# 如果启动时报 unknown option，把 .env 里 DATABASE_URL 的 &channel_binding=require 去掉即可
+# （Neon 服务端默认不强制 channel binding）。
+sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "migrate", "uuid", "tls-rustls"] }
 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-opentelemetry = "0.30"
-opentelemetry_sdk = { version = "0.30", features = ["trace", "metrics", "rt-tokio"] }
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["trace", "metrics", "rt-tokio"] }
 # 注意：不要用 reqwest-client（异步），BatchSpanProcessor 的默认实现不支持它，
 # 必须用 reqwest-blocking-client（自带内部 runtime），见
 # https://docs.rs/opentelemetry_sdk/0.30.0/opentelemetry_sdk/trace/index.html
-opentelemetry-otlp = { version = "0.30", default-features = false, features = ["http-proto", "http-json", "reqwest-blocking-client", "trace", "metrics"] }
-opentelemetry-http = "0.30"
-tracing-opentelemetry = "0.31"
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "http-json", "reqwest-blocking-client", "trace", "metrics"] }
+opentelemetry-http = "0.33"
+tracing-opentelemetry = "0.34"
 
 [profile.release]
 lto = true
